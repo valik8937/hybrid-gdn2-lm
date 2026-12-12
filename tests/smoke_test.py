@@ -16,6 +16,7 @@ from test_linear_attention import (
     test_wy_fp16_error_small,
 )
 from test_loss import test_chunked_ce_matches_reference
+from test_memory import test_memory_helpers_cpu
 from test_model import test_all_linear_variants_step, test_default_config_param_count
 from test_optim import test_muon_factory_and_step
 
@@ -28,6 +29,7 @@ if __name__ == "__main__":
     test_wy_chunkwise_matches_recurrent()
     test_wy_fp16_error_small()
     test_chunked_ce_matches_reference()
+    test_memory_helpers_cpu()
     test_all_linear_variants_step()
     test_default_config_param_count()
     test_encode_texts_appends_eos()

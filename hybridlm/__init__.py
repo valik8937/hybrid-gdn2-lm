@@ -10,7 +10,10 @@ Modules:
   model             Block + GPT assembly
   data              tokenization helpers + packed-bin batch sampling
   checkpoint        atomic save/load of training checkpoints
-  training          training loop (used by root train.py CLI)
+  optim               Muon (2D matrices) + AdamW (rest), AdamW fallback
+  losses              chunked linear cross-entropy (no full logits)
+  memory              GPU allocated/reserved/peak + host RSS reporting
+  training            training loop (used by root train.py CLI)
 """
 
 from .config import GPTConfig

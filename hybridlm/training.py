@@ -19,6 +19,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from .checkpoint import load_checkpoint, save_checkpoint as write_checkpoint
 from .config import GPTConfig
 from .data import sample_batch
+from .memory import format_memory, reset_peak_stats
 from .model import GPT
 from .optim import build_optimizers, set_lr, step_optimizers, zero_grads
 
@@ -103,6 +104,16 @@ def run_training(args):
     scaler = torch.amp.GradScaler(
         "cuda", enabled=use_amp and amp_dtype == torch.float16
     )
+
+    for fname in ("train.bin", "val.bin"):
+        fpath = os.path.join(args.data_dir, fname)
+        if not os.path.exists(fpath):
+            raise SystemExit(
+                f"Missing {fpath}. Data is not in git and does not survive a "
+                f"fresh Kaggle session — run first:\n"
+                f"  python3 prepare_data.py --tokens 20000000   # small smoke set\n"
+                f"  python3 prepare_data.py --tokens 700000000  # full set"
+            )
 
     train_data = np.memmap(
         os.path.join(args.data_dir, "train.bin"), dtype=np.uint16, mode="r"
@@ -195,6 +206,7 @@ def run_training(args):
         return float(np.mean(losses))
 
     model.train()
+    reset_peak_stats(device)
     t_start = time.time()
     tokens_seen = 0
     loss_accum = 0.0
@@ -238,7 +250,7 @@ def run_training(args):
             print(
                 f"step {step + 1}/{total_steps} loss {avg_loss:.4f} "
                 f"lr {lr:.2e} tok/s {tokens_seen / max(elapsed, 1e-9):,.0f} "
-                f"elapsed {elapsed / 60:.1f}min",
+                f"elapsed {elapsed / 60:.1f}min | {format_memory(device)}",
                 flush=True,
             )
             loss_accum = 0.0
