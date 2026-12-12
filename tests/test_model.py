@@ -31,8 +31,10 @@ def test_all_linear_variants_step():
 
         idx = torch.randint(0, cfg.vocab_size, (2, 37))
         logits, loss = model(idx, idx)
-        assert logits.shape == (2, 37, cfg.vocab_size)
+        assert logits is None  # chunked CE path does not materialize logits
         assert torch.isfinite(loss)
+        logits_only, no_loss = model(idx)
+        assert logits_only.shape == (2, 37, cfg.vocab_size) and no_loss is None
         loss.backward()
         grads = [p.grad for p in model.parameters() if p.grad is not None]
         assert grads and all(torch.isfinite(g).all() for g in grads)

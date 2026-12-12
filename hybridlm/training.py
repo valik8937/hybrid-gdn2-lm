@@ -1,7 +1,8 @@
 """Training loop. Root train.py is a thin CLI wrapper around this module.
 
 Defaults target 2x T4 (16GB): FP16 autocast, per-device micro-batch
-4x2048 tokens, grad accumulation to ~65k tokens/step (adjust for 1 GPU).
+2x2048 tokens, grad accumulation to ~65k tokens/step (adjust for 1 GPU).
+Micro-batch 4 OOMs on T4 (verified); use --grad-checkpoint if needed.
 """
 
 import argparse
@@ -31,9 +32,9 @@ def parse_args(argv=None):
                     help="override planned optimizer steps (e.g. for smoke tests)")
     ap.add_argument("--time-budget-minutes", type=float, default=None,
                     help="stop and save a checkpoint after this many minutes")
-    ap.add_argument("--batch-size", type=int, default=4,
-                    help="sequences per device per micro-step")
-    ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--batch-size", type=int, default=2,
+                    help="sequences per device per micro-step (4 OOMs on T4)")
+    ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--seq-len", type=int, default=2048)
     ap.add_argument("--lr", type=float, default=3e-3)
     ap.add_argument("--min-lr-ratio", type=float, default=0.1)

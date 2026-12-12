@@ -2,11 +2,11 @@
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from .attention import GatedDeltaAttention, SoftmaxAttention
 from .config import GPTConfig
 from .feedforward import SwiGLU
+from .losses import chunked_linear_cross_entropy
 from .norms import RMSNorm
 
 
@@ -72,11 +72,15 @@ class GPT(nn.Module):
             else:
                 x = block(x)
         x = self.final_norm(x)
-        logits = self.lm_head(x)
-        loss = None
         if targets is not None:
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
-        return logits, loss
+            # Chunked CE: never materializes (tokens x vocab) logits, which
+            # OOMs on 16GB T4 at seq=2048. Returns logits=None in this path.
+            loss = chunked_linear_cross_entropy(
+                x, self.lm_head.weight, targets, chunk_tokens=1024
+            )
+            return None, loss
+        logits = self.lm_head(x)
+        return logits, None
 
     def num_params(self) -> int:
         seen = set()

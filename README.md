@@ -92,14 +92,15 @@ python prepare_data.py --tokens 700000000   # стрімінг + токеніз�
 
 torchrun --nproc_per_node=2 train.py \
     --tokens 600000000 \
-    --batch-size 4 --grad-accum 4 \
+    --batch-size 2 --grad-accum 8 \
     --time-budget-minutes 300
 ```
 
-- Одна GPU (Colab): `python train.py ... --grad-accum 8`.
+- Одна GPU (Colab): `python train.py ... --grad-accum 16`.
 - Продовжити після обриву сесії Kaggle: скачай `checkpoints/last.pt` зі
   збереженої сесії й запусти з `--resume checkpoints/last.pt`.
-- Якщо OOM на мікробатчі: зменш `--batch-size` до 2 і збільш `--grad-accum`.
+- Мікробатч 4 на T4 дає OOM (перевірено на Kaggle): дефолт тут 2.
+  Якщо й 2 не влазить — додай `--grad-checkpoint` або падай до 1.
 - Перші логи показують реальні tok/s — став чесну цифру `--tokens` під свій час.
 - Порівняння варіантів: той самий запуск із `--linear-variant gdn2`, `--optimizer adamw`
   тощо. Міняти конфіг на льоту в resume не можна (конфіг лежить у чекпоінті).
