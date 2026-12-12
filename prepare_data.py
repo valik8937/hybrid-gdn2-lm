@@ -103,3 +103,8 @@ def main():
 
 if __name__ == "__main__":
     main()
+    # Files are already closed (done is printed after the with-blocks).
+    # HF streaming leaves background download threads that can hang on
+    # interpreter shutdown retrying fetches ('Bad file descriptor'); exit
+    # directly instead of waiting for atexit/thread joins.
+    os._exit(0)
