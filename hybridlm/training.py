@@ -6,6 +6,7 @@ Micro-batch 4 OOMs on T4 (verified); use --grad-checkpoint if needed.
 """
 
 import argparse
+import contextlib
 import math
 import os
 import time
@@ -201,16 +202,22 @@ def run_training(args):
         lr = get_lr(step, total_steps, warmup_steps, args.lr, min_lr)
         set_lr(optimizers, lr)
 
-        for _ in range(args.grad_accum):
+        for micro in range(args.grad_accum):
             x, y = sample_batch(train_data, args.batch_size, args.seq_len, rng, device)
-            with torch.autocast(
-                device_type=device.type, dtype=amp_dtype, enabled=use_amp
-            ):
-                _, loss = model(x, y)
-            loss = loss / args.grad_accum
-            scaler.scale(loss).backward()
-            loss_accum += loss.item()
-            loss_count += 1
+            # Only the last micro-step all-reduces gradients under DDP.
+            sync_ctx = (
+                model.no_sync()
+                if distributed and micro < args.grad_accum - 1
+                else contextlib.nullcontext()
+            )
+            with sync_ctx:
+                with torch.autocast(
+                    device_type=device.type, dtype=amp_dtype, enabled=use_amp
+                ):
+                    _, loss = model(x, y)
+                loss_accum += loss.item()  # log the true (unscaled) loss
+                loss_count += 1
+                scaler.scale(loss / args.grad_accum).backward()
             tokens_seen += args.batch_size * args.seq_len * max(world_size, 1)
 
         if args.grad_clip > 0:
@@ -232,8 +239,10 @@ def run_training(args):
             loss_accum = 0.0
             loss_count = 0
 
-        if is_main and args.eval_every > 0 and (step + 1) % args.eval_every == 0:
-            print(f"val loss @ step {step + 1}: {evaluate():.4f}", flush=True)
+        if args.eval_every > 0 and (step + 1) % args.eval_every == 0:
+            val_loss = evaluate()  # all ranks evaluate to stay in sync under DDP
+            if is_main:
+                print(f"val loss @ step {step + 1}: {val_loss:.4f}", flush=True)
 
         if args.save_every > 0 and (step + 1) % args.save_every == 0:
             save(step + 1)
