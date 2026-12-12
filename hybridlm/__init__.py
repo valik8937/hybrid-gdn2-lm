@@ -13,6 +13,7 @@ Modules:
   optim               Muon (2D matrices) + AdamW (rest), AdamW fallback
   losses              chunked linear cross-entropy (no full logits)
   memory              GPU allocated/reserved/peak + host RSS reporting
+  kernels/            optional fused Triton backends (FLA GDN-2)
   training            training loop (used by root train.py CLI)
 """
 

@@ -17,6 +17,7 @@ class GPTConfig:
     gate_rank: int = 64  # low-rank trunk for erase/write/decay gate projections
     gdn_chunk_size: int = 64
     gdn_checkpoint_chunks: bool = True  # recompute chunks in backward (T4 memory)
+    core_impl: str = "auto"  # "auto" (FLA Triton if avail.) | "pytorch" | "fla"
     core_dtype: str = "auto"  # "auto" | "fp32" | "fp16" for delta-core GEMMs
     gdn_solver: str = "neumann"  # "neumann" (matmul only) | "triangular"
     decay_log_min: float = -2.0  # lower bound on per-step log-decay (stability)

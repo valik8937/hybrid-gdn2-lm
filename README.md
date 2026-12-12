@@ -59,6 +59,13 @@ tests/                  тести по модулях (без pytest): python t
   тримаються референсом у середині чанка — похибка проти FP32-референсу <0,1% RMS
   у тестах. Хочеш строго FP32 — `--core-dtype fp32`; солвер на вибір
   `--gdn-solver triangular|neumann`.
+- **Triton-бекенд (FLA)**: для варіанта `gdn2` за наявності пакета
+  `flash-linear-attention` ядро йде через fused Triton-кернели FLA
+  (`fla.ops.gdn2.chunk_gdn2`, включно з backward). Установка на Kaggle:
+  `pip install --no-deps fla-core` (беремо тільки кернели, torch/triton лишаємо
+  образові). Якщо FLA нема або кернел не завівся на залізі — автоматичний
+  фолбек на batched PyTorch WY (`--core-impl pytorch` форсить його вручну;
+  для `kda_plus` фолбек і є основним шляхом, бо FLA KDA+ не реалізує).
 - Гейти erase/write/decay генеруються низькоранговим trunk-ом
   (d_model → 64 → heads), за аргументом Muir (arXiv:2611.08376) про меншу
   чутливість erase-гейта; decay — у логарифмічній параметризації GDN-2.

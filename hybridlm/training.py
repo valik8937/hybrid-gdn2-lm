@@ -64,6 +64,8 @@ def parse_args(argv=None):
     ap.add_argument("--core-dtype", default="auto", choices=["auto", "fp32", "fp16"],
                     help="GEMM dtype inside the delta core (auto = follow autocast)")
     ap.add_argument("--gdn-solver", default="neumann", choices=["neumann", "triangular"])
+    ap.add_argument("--core-impl", default="auto", choices=["auto", "pytorch", "fla"],
+                    help="auto: FLA Triton kernels for gdn2 if installed, else PyTorch")
     return ap.parse_args(argv)
 
 
@@ -134,6 +136,7 @@ def run_training(args):
         softmax_every=args.softmax_every,
         linear_variant=args.linear_variant,
         core_dtype=args.core_dtype,
+        core_impl=args.core_impl,
         gdn_solver=args.gdn_solver,
         grad_checkpoint=args.grad_checkpoint,
     )

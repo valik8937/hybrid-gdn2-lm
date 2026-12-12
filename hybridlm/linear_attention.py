@@ -391,3 +391,111 @@ def delta_chunkwise_wy(
             )
         outs.append(out_c)
     return torch.cat(outs, dim=2), state
+
+
+def delta_chunkwise_batched(
+    q,
+    k,
+    v,
+    log_decay,
+    erase,
+    write,
+    symmetric=False,
+    chunk_size=64,
+    initial_state=None,
+    compute_dtype=None,
+):
+    """WY chunkwise form with all chunks batched into single GEMMs.
+
+    Same math as delta_chunkwise_wy, but the per-chunk Python loop is
+    replaced by tensor ops over a (B, H, n_chunks, C, D) grid: Gram
+    matrices, the Neumann inverse and output projections are a handful
+    of batched GEMM launches for the whole sequence. Only the inter-chunk
+    state propagation loops (n_chunks iterations of small matmuls).
+    This removes the launch overhead that dominates on CUDA at small
+    chunk sizes. State is carried in FP32 at chunk boundaries.
+    """
+    if compute_dtype is None:
+        compute_dtype = q.dtype
+    B, H, T, Dk = q.shape
+    Dv = v.shape[-1]
+
+    pad = (-T) % chunk_size
+    if pad:
+        def _pad(x):
+            return torch.nn.functional.pad(x, (0, 0, 0, pad))
+
+        q, k, v = _pad(q), _pad(k), _pad(v)
+        log_decay = _pad(log_decay)
+        erase, write = _pad(erase), _pad(write)
+    Tpad = T + pad
+    Nc = Tpad // chunk_size
+    C = chunk_size
+
+    def chunks(x):
+        return x.reshape(B, H, Nc, C, x.shape[-1])
+
+    write_key, erase_key, residual_key, z, _a = _derived_keys(
+        k.float(), v.float(), log_decay.float(), erase.float(), write.float(),
+        symmetric,
+    )
+    g_c = chunks(log_decay.float())
+    cumlog = torch.cumsum(g_c, dim=3)  # (B,H,Nc,C,Dk)
+    ref = 0.5 * (cumlog[:, :, :, 0, :] + cumlog[:, :, :, -1, :])  # (B,H,Nc,Dk)
+    gs = torch.exp(cumlog - ref.unsqueeze(3))
+
+    def scaled(x):
+        return x.to(compute_dtype)
+
+    w_norm = scaled(chunks(write_key) / gs)
+    e_bar = scaled(gs * chunks(erase_key))
+    r_norm = scaled(chunks(residual_key) / gs) if symmetric else None
+    q_g = scaled(gs * chunks(q.float()))
+    z_c = scaled(chunks(z))
+
+    device = q.device
+    tril = torch.tril(torch.ones(C, C, dtype=torch.bool, device=device))
+    strict = torch.tril(
+        torch.ones(C, C, dtype=torch.bool, device=device), diagonal=-1
+    )
+    t_mat = (e_bar @ w_norm.transpose(-1, -2)).masked_fill(~strict, 0.0)
+    a_inv = _neumann_inverse_lower_triangular(t_mat)
+    y_aux = a_inv @ e_bar  # (B,H,Nc,C,Dk)
+    rhs_known = z_c
+    if symmetric:
+        j_mat = (e_bar @ r_norm.transpose(-1, -2)).masked_fill(~strict, 0.0)
+        rhs_known = rhs_known - j_mat @ z_c
+    u_aux = a_inv @ rhs_known  # (B,H,Nc,C,Dv)
+    a_qw = (q_g @ w_norm.transpose(-1, -2)).masked_fill(~tril, 0.0)
+    a_qr = (
+        (q_g @ r_norm.transpose(-1, -2)).masked_fill(~tril, 0.0) if symmetric else None
+    )
+
+    # Sequential pass over chunk-boundary states (fp32).
+    state = _zeros_state(B, H, Dk, Dv, q, initial_state).float()
+    s0_list, delta_list = [], []
+    gs_last = gs[:, :, :, -1, :]  # (B,H,Nc,Dk)
+    for n in range(Nc):
+        # Chunk-local scaled initial state: S_hat0 = S0 * exp(ref_n)
+        s0_hat = state * torch.exp(ref[:, :, n]).unsqueeze(-1)
+        s0_list.append(s0_hat)
+        delta_n = u_aux[:, :, n] - y_aux[:, :, n] @ s0_hat.to(compute_dtype)
+        delta_list.append(delta_n)
+        s_hat_new = s0_hat + w_norm[:, :, n].float().transpose(
+            -1, -2
+        ) @ delta_n.float()
+        if symmetric:
+            s_hat_new = s_hat_new + r_norm[:, :, n].float().transpose(
+                -1, -2
+            ) @ z_c[:, :, n].float()
+        state = gs_last[:, :, n].unsqueeze(-1) * s_hat_new
+
+    s0_stack = torch.stack(s0_list, dim=2)  # (B,H,Nc,Dk,Dv) fp32
+    delta_stack = torch.stack(delta_list, dim=2)  # (B,H,Nc,C,Dv)
+    out = q_g @ s0_stack.to(compute_dtype)
+    out = out + a_qw @ delta_stack
+    if symmetric:
+        out = out + a_qr @ z_c
+
+    out = out.reshape(B, H, Tpad, Dv)[:, :, :T, :]
+    return out.to(q.dtype), state

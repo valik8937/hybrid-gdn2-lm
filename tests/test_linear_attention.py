@@ -5,6 +5,7 @@ import torch.nn.functional as F
 
 from hybridlm.linear_attention import (
     delta_chunkwise,
+    delta_chunkwise_batched,
     delta_chunkwise_wy,
     delta_recurrent,
     gated_delta_chunkwise,
@@ -139,6 +140,46 @@ def test_wy_fp16_error_small():
         ).item()
         assert torch.isfinite(out_c).all() and rel < 0.01, (symmetric, rel)
         print(f"OK WY FP16 symmetric={symmetric} rel RMS error {rel:.4f}")
+
+
+def test_batched_chunkwise_matches_recurrent():
+    torch.manual_seed(0)
+    for symmetric in (False, True):
+        _check(
+            _gen_make(),
+            lambda *a: delta_recurrent(*a, symmetric=symmetric),
+            lambda *a: delta_chunkwise_batched(
+                *a, symmetric=symmetric, chunk_size=16
+            ),
+            f"batched WY {'KDA+' if symmetric else 'GDN-2'} == recurrent",
+        )
+
+
+def test_batched_fp16_error_small():
+    torch.manual_seed(5)
+    B, H, T, D = 2, 4, 512, 32
+    base = [
+        F.normalize(torch.randn(B, H, T, D), dim=-1) * (D**-0.5),
+        F.normalize(torch.randn(B, H, T, D), dim=-1),
+        torch.randn(B, H, T, D),
+        (-F.softplus(torch.randn(B, H, T, D)) * 0.3).clamp_min(-1.0),
+        torch.sigmoid(torch.randn(B, H, T, D)),
+        torch.sigmoid(torch.randn(B, H, T, D)),
+    ]
+    for symmetric in (False, True):
+        out_r, _ = delta_recurrent(*base, symmetric=symmetric)
+        out_c, _ = delta_chunkwise_batched(
+            *base,
+            symmetric=symmetric,
+            chunk_size=16,
+            compute_dtype=torch.float16,
+        )
+        rel = (
+            (out_r - out_c.float()).pow(2).mean().sqrt()
+            / out_r.pow(2).mean().sqrt()
+        ).item()
+        assert torch.isfinite(out_c).all() and rel < 0.01, (symmetric, rel)
+        print(f"OK batched FP16 symmetric={symmetric} rel RMS error {rel:.4f}")
 
 
 def test_tied_scalar_gates_reduce_to_gdn():

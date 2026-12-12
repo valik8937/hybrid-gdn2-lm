@@ -41,7 +41,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .config import GPTConfig
-from .linear_attention import delta_chunkwise_wy
+from .kernels.fla_backend import try_gdn2_fla
+from .linear_attention import delta_chunkwise_batched, delta_chunkwise_wy
 from .norms import RMSNorm
 from .rope import apply_rope, rope_cos_sin
 
@@ -97,6 +98,7 @@ class GatedDeltaAttention(nn.Module):
         super().__init__()
         assert cfg.linear_variant in ("gdn", "gdn2", "kda_plus"), cfg.linear_variant
         assert cfg.core_dtype in ("auto", "fp32", "fp16"), cfg.core_dtype
+        assert cfg.core_impl in ("auto", "pytorch", "fla"), cfg.core_impl
         assert cfg.gdn_solver in ("neumann", "triangular"), cfg.gdn_solver
         self.cfg = cfg
         self.variant = cfg.linear_variant
@@ -174,8 +176,9 @@ class GatedDeltaAttention(nn.Module):
         v = self._short_conv(self.v_proj(x), self.conv_v).view(B, T, H, Dh)
 
         proj_dtype = q.dtype
-        q = (F.normalize(q.float(), dim=-1) * (Dh**-0.5)).to(proj_dtype)
-        k = F.normalize(k.float(), dim=-1).to(proj_dtype)
+        q_unit = F.normalize(q.float(), dim=-1).to(proj_dtype)
+        k_unit = F.normalize(k.float(), dim=-1).to(proj_dtype)
+        q_scaled = q_unit * (Dh**-0.5)
 
         compute_dtype = self._resolve_core_dtype(proj_dtype)
         is_half = compute_dtype in (torch.float16, torch.bfloat16)
@@ -184,6 +187,7 @@ class GatedDeltaAttention(nn.Module):
         )
         decay_floor = -1.0 if is_half else self.cfg.decay_log_min
 
+        erase_bthd = write_bthd = log_decay_bthd = None
         if self.variant == "gdn":
             alpha = torch.sigmoid(self.alpha_proj(x).float())  # (B,T,H)
             beta = torch.sigmoid(self.beta_proj(x).float())
@@ -194,30 +198,66 @@ class GatedDeltaAttention(nn.Module):
             symmetric = False
         else:
             trunk = self.gate_in(x.float())
-            erase = torch.sigmoid(self.erase_head(trunk)).view(B, T, H, Dh)
-            write = torch.sigmoid(self.write_head(trunk)).view(B, T, H, Dh)
+            erase_bthd = torch.sigmoid(self.erase_head(trunk)).view(B, T, H, Dh)
+            write_bthd = torch.sigmoid(self.write_head(trunk)).view(B, T, H, Dh)
             decay_raw = self.decay_head(trunk).view(B, T, H, Dh)
-            log_decay = -torch.exp(self.A_log)[None, None] * F.softplus(
+            log_decay_bthd = -torch.exp(self.A_log)[None, None] * F.softplus(
                 decay_raw + self.dt_bias.view(H, Dh)
             )
-            log_decay = log_decay.clamp_min(decay_floor).transpose(1, 2)
-            erase = erase.transpose(1, 2)
-            write = write.transpose(1, 2)
+            log_decay_bthd = log_decay_bthd.clamp_min(decay_floor)
+            log_decay = log_decay_bthd.transpose(1, 2)
+            erase = erase_bthd.transpose(1, 2)
+            write = write_bthd.transpose(1, 2)
             symmetric = self.variant == "kda_plus"
 
-        y, _ = delta_chunkwise_wy(
-            q.transpose(1, 2),
-            k.transpose(1, 2),
-            v.transpose(1, 2),
-            log_decay,
-            erase,
-            write,
-            symmetric=symmetric,
-            chunk_size=chunk_size,
-            checkpoint_chunks=self.cfg.gdn_checkpoint_chunks,
-            compute_dtype=compute_dtype,
-            solver=self.cfg.gdn_solver,
-        )
+        y = None
+        if (
+            self.variant == "gdn2"
+            and self.cfg.core_impl in ("auto", "fla")
+            and x.is_cuda
+        ):
+            # Fused Triton kernels via flash-linear-attention (q unscaled;
+            # the kernel applies scale). Falls back to batched PyTorch on
+            # any failure (handled inside try_gdn2_fla).
+            y_bthd = try_gdn2_fla(
+                q_unit,
+                k_unit,
+                v,
+                log_decay_bthd,
+                erase_bthd,
+                write_bthd,
+                scale=float(Dh**-0.5),
+            )
+            if y_bthd is not None:
+                y = y_bthd.transpose(1, 2)  # (B,H,T,Dh)
+
+        if y is None:
+            if self.cfg.gdn_solver == "neumann":
+                y, _ = delta_chunkwise_batched(
+                    q_scaled.transpose(1, 2),
+                    k_unit.transpose(1, 2),
+                    v.transpose(1, 2),
+                    log_decay,
+                    erase,
+                    write,
+                    symmetric=symmetric,
+                    chunk_size=chunk_size,
+                    compute_dtype=compute_dtype,
+                )
+            else:
+                y, _ = delta_chunkwise_wy(
+                    q_scaled.transpose(1, 2),
+                    k_unit.transpose(1, 2),
+                    v.transpose(1, 2),
+                    log_decay,
+                    erase,
+                    write,
+                    symmetric=symmetric,
+                    chunk_size=chunk_size,
+                    checkpoint_chunks=self.cfg.gdn_checkpoint_chunks,
+                    compute_dtype=compute_dtype,
+                    solver=self.cfg.gdn_solver,
+                )
 
         y = y.transpose(1, 2).contiguous().view(B, T, H, Dh)  # (B,T,H,Dh)
         y = self.out_norm(y)
