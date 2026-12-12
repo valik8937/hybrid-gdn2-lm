@@ -60,6 +60,9 @@ def parse_args(argv=None):
     ap.add_argument("--softmax-every", type=int, default=4)
     ap.add_argument("--linear-variant", default="kda_plus",
                     choices=["kda_plus", "gdn2", "gdn"])
+    ap.add_argument("--core-dtype", default="auto", choices=["auto", "fp32", "fp16"],
+                    help="GEMM dtype inside the delta core (auto = follow autocast)")
+    ap.add_argument("--gdn-solver", default="neumann", choices=["neumann", "triangular"])
     return ap.parse_args(argv)
 
 
@@ -119,6 +122,8 @@ def run_training(args):
         max_seq_len=args.seq_len,
         softmax_every=args.softmax_every,
         linear_variant=args.linear_variant,
+        core_dtype=args.core_dtype,
+        gdn_solver=args.gdn_solver,
         grad_checkpoint=args.grad_checkpoint,
     )
     model = GPT(cfg).to(device)

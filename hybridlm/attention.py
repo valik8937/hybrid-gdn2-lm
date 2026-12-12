@@ -16,6 +16,18 @@ GatedDeltaAttention implements three delta-rule variants behind one interface
                a decay-regulated residual write. Non-expansive propagation:
                state norm cannot grow without new writes.
 
+All variants run through the WY-normalized chunkwise core
+(linear_attention.delta_chunkwise_wy): cumulative decay is absorbed into
+scaled keys with a mid-chunk log reference, GEMMs run in cfg.core_dtype
+("auto" follows the projection dtype, i.e. FP16 tensor cores under CUDA
+autocast on T4), cumulative log-decay and the recurrent state stay FP32.
+Stabilization for the FP16 path: per-step log-decay is clamped below
+(alpha >= exp(-1)) and chunk size drops to 16, which keeps every scaled
+factor inside FP16 range (verified against the FP32 recurrent reference
+in tests: ~0.06% RMS output error). The triangular system is solved by a
+matmul-only Neumann/doubling inverse, avoiding many small
+solve_triangular calls on CUDA.
+
 Gate projections for gdn2/kda_plus use a shared low-rank trunk
 (d_model -> gate_rank -> heads) instead of three full projections;
 this follows the sensitivity-allocation finding of Muir (arXiv:2611.08376)
@@ -29,7 +41,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .config import GPTConfig
-from .linear_attention import delta_chunkwise, gated_delta_chunkwise
+from .linear_attention import delta_chunkwise_wy
 from .norms import RMSNorm
 from .rope import apply_rope, rope_cos_sin
 
@@ -84,6 +96,8 @@ class GatedDeltaAttention(nn.Module):
     def __init__(self, cfg: GPTConfig):
         super().__init__()
         assert cfg.linear_variant in ("gdn", "gdn2", "kda_plus"), cfg.linear_variant
+        assert cfg.core_dtype in ("auto", "fp32", "fp16"), cfg.core_dtype
+        assert cfg.gdn_solver in ("neumann", "triangular"), cfg.gdn_solver
         self.cfg = cfg
         self.variant = cfg.linear_variant
         self.n_head = cfg.n_head
@@ -144,6 +158,14 @@ class GatedDeltaAttention(nn.Module):
         y = conv(y)
         return F.silu(y.transpose(1, 2))
 
+    def _resolve_core_dtype(self, proj_dtype):
+        if self.cfg.core_dtype == "fp32":
+            return torch.float32
+        if self.cfg.core_dtype == "fp16":
+            return torch.float16
+        # auto: follow projection dtype (FP16 under CUDA autocast, else FP32)
+        return proj_dtype if proj_dtype in (torch.float16, torch.bfloat16) else torch.float32
+
     def forward(self, x):
         B, T, _ = x.shape
         H, Dh = self.n_head, self.head_dim
@@ -151,19 +173,25 @@ class GatedDeltaAttention(nn.Module):
         k = self._short_conv(self.k_proj(x), self.conv_k).view(B, T, H, Dh)
         v = self._short_conv(self.v_proj(x), self.conv_v).view(B, T, H, Dh)
 
-        q = F.normalize(q.float(), dim=-1) * (Dh**-0.5)
-        k = F.normalize(k.float(), dim=-1)
-        v = v.float()
-        qh = q.transpose(1, 2)
-        kh = k.transpose(1, 2)
-        vh = v.transpose(1, 2)
+        proj_dtype = q.dtype
+        q = (F.normalize(q.float(), dim=-1) * (Dh**-0.5)).to(proj_dtype)
+        k = F.normalize(k.float(), dim=-1).to(proj_dtype)
+
+        compute_dtype = self._resolve_core_dtype(proj_dtype)
+        is_half = compute_dtype in (torch.float16, torch.bfloat16)
+        chunk_size = (
+            min(self.cfg.gdn_chunk_size, 16) if is_half else self.cfg.gdn_chunk_size
+        )
+        decay_floor = -1.0 if is_half else self.cfg.decay_log_min
 
         if self.variant == "gdn":
-            alpha = torch.sigmoid(self.alpha_proj(x).float()).transpose(1, 2)
-            beta = torch.sigmoid(self.beta_proj(x).float()).transpose(1, 2)
-            y, _ = gated_delta_chunkwise(
-                qh, kh, vh, alpha, beta, chunk_size=self.cfg.gdn_chunk_size
-            )
+            alpha = torch.sigmoid(self.alpha_proj(x).float())  # (B,T,H)
+            beta = torch.sigmoid(self.beta_proj(x).float())
+            log_decay = torch.log(alpha.clamp_min(1e-6)).clamp_min(decay_floor)
+            log_decay = log_decay.unsqueeze(-1).transpose(1, 2)  # (B,H,T,1)
+            erase = beta.unsqueeze(-1).transpose(1, 2)  # (B,H,T,1) broadcast
+            write = beta.unsqueeze(-1).transpose(1, 2)
+            symmetric = False
         else:
             trunk = self.gate_in(x.float())
             erase = torch.sigmoid(self.erase_head(trunk)).view(B, T, H, Dh)
@@ -172,17 +200,24 @@ class GatedDeltaAttention(nn.Module):
             log_decay = -torch.exp(self.A_log)[None, None] * F.softplus(
                 decay_raw + self.dt_bias.view(H, Dh)
             )
-            y, _ = delta_chunkwise(
-                qh,
-                kh,
-                vh,
-                log_decay.transpose(1, 2),
-                erase.transpose(1, 2),
-                write.transpose(1, 2),
-                symmetric=(self.variant == "kda_plus"),
-                chunk_size=self.cfg.gdn_chunk_size,
-                checkpoint_chunks=self.cfg.gdn_checkpoint_chunks,
-            )
+            log_decay = log_decay.clamp_min(decay_floor).transpose(1, 2)
+            erase = erase.transpose(1, 2)
+            write = write.transpose(1, 2)
+            symmetric = self.variant == "kda_plus"
+
+        y, _ = delta_chunkwise_wy(
+            q.transpose(1, 2),
+            k.transpose(1, 2),
+            v.transpose(1, 2),
+            log_decay,
+            erase,
+            write,
+            symmetric=symmetric,
+            chunk_size=chunk_size,
+            checkpoint_chunks=self.cfg.gdn_checkpoint_chunks,
+            compute_dtype=compute_dtype,
+            solver=self.cfg.gdn_solver,
+        )
 
         y = y.transpose(1, 2).contiguous().view(B, T, H, Dh)  # (B,T,H,Dh)
         y = self.out_norm(y)

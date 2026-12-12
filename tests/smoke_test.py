@@ -12,6 +12,8 @@ from test_linear_attention import (
     test_kdaplus_chunkwise_matches_recurrent,
     test_scalar_chunkwise_matches_recurrent,
     test_tied_scalar_gates_reduce_to_gdn,
+    test_wy_chunkwise_matches_recurrent,
+    test_wy_fp16_error_small,
 )
 from test_loss import test_chunked_ce_matches_reference
 from test_model import test_all_linear_variants_step, test_default_config_param_count
@@ -23,6 +25,8 @@ if __name__ == "__main__":
     test_kdaplus_chunkwise_matches_recurrent()
     test_kdaplus_checkpoint_chunks_match()
     test_tied_scalar_gates_reduce_to_gdn()
+    test_wy_chunkwise_matches_recurrent()
+    test_wy_fp16_error_small()
     test_chunked_ce_matches_reference()
     test_all_linear_variants_step()
     test_default_config_param_count()

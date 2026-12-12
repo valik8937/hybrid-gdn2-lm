@@ -258,3 +258,136 @@ def delta_chunkwise(
             out_c, state = _delta_chunk(*args, symmetric)
         outs.append(out_c)
     return torch.cat(outs, dim=2), state
+
+
+# ---------------------------------------------------------------------------
+# 3) WY-normalized chunkwise form (fast path used by the model)
+# ---------------------------------------------------------------------------
+
+def _neumann_inverse_lower_triangular(t):
+    """Inverse of (I + T) for strictly lower-triangular T, via doubling.
+
+    (I + T)^{-1} = sum_{m=0}^{C-1} (-T)^m  (finite series, T nilpotent).
+    Doubling: S <- S + P @ S, P <- P @ P with P = (-T)^{2^k}.
+    Pure batched GEMM — much faster on CUDA than many small triangular
+    solves; identical math in exact arithmetic.
+    """
+    c = t.shape[-1]
+    eye = torch.eye(c, dtype=t.dtype, device=t.device)
+    s = eye.expand_as(t).clone()
+    p = -t
+    power = 1
+    while power < c:
+        s = s + p @ s
+        p = p @ p
+        power *= 2
+    return s
+
+
+def _delta_chunk_wy(q_c, k_c, v_c, g_c, erase_c, write_c, state, symmetric,
+                    compute_dtype, solver):
+    """One WY-normalized chunk. `state` is float32 at chunk boundaries.
+
+    Cumulative decay is absorbed into scaled keys (gamma_i * erase_i and
+    write_j / gamma_j with a mid-chunk log reference), so the only big
+    operations are plain GEMMs: no (C, C, D) decay-ratio tensor and no
+    division by tiny cumulative decays (ratios are formed after scaling).
+    """
+    B, H, C, Dk = q_c.shape
+    write_key, erase_key, residual_key, z, _alpha = _derived_keys(
+        k_c.float(), v_c.float(), g_c.float(), erase_c.float(), write_c.float(),
+        symmetric,
+    )
+    cumlog = torch.cumsum(g_c.float(), dim=2)  # (B,H,C,Dk), <= 0
+    # Mid-chunk log reference balances the scaled gammas around 1.
+    ref = 0.5 * (cumlog[:, :, 0:1, :] + cumlog[:, :, -1:, :])
+    gs = torch.exp(cumlog - ref)  # scaled cumulative decay, around 1
+    # State in scaled coordinates: S_hat0 = S0 / gs_boundary, gs_boundary=exp(-ref)
+    s0_hat = state * torch.exp(ref.squeeze(2)).unsqueeze(-1)
+
+    def scaled(x):
+        return x.to(compute_dtype)
+
+    w_norm = scaled(write_key / gs)
+    e_bar = scaled(gs * erase_key)
+    r_norm = scaled(residual_key / gs) if symmetric else None
+    q_g = scaled(gs * q_c.float())
+    z_c = scaled(z)
+    s0_c = scaled(s0_hat)
+
+    tril = torch.tril(torch.ones(C, C, dtype=torch.bool, device=q_c.device))
+    strict = torch.tril(
+        torch.ones(C, C, dtype=torch.bool, device=q_c.device), diagonal=-1
+    )
+    t_mat = (e_bar @ w_norm.transpose(-1, -2)).masked_fill(~strict, 0.0)
+    rhs = z_c - e_bar @ s0_c
+    if symmetric:
+        j_mat = (e_bar @ r_norm.transpose(-1, -2)).masked_fill(~strict, 0.0)
+        rhs = rhs - j_mat @ z_c
+
+    if solver == "neumann":
+        delta = _neumann_inverse_lower_triangular(t_mat) @ rhs
+    else:  # triangular solve in fp32
+        eye = torch.eye(C, dtype=torch.float32, device=q_c.device)
+        delta = torch.linalg.solve_triangular(
+            eye + t_mat.float(), rhs.float(), upper=False
+        ).to(compute_dtype)
+
+    out = q_g @ s0_c + (q_g @ w_norm.transpose(-1, -2)).masked_fill(~tril, 0.0) @ delta
+    if symmetric:
+        out = out + (q_g @ r_norm.transpose(-1, -2)).masked_fill(~tril, 0.0) @ z_c
+
+    # End state back in original coordinates, accumulated in fp32.
+    s_hat_new = (
+        s0_hat
+        + w_norm.float().transpose(-1, -2) @ delta.float()
+    )
+    if symmetric:
+        s_hat_new = s_hat_new + r_norm.float().transpose(-1, -2) @ z_c.float()
+    state_new = gs[:, :, -1].unsqueeze(-1) * s_hat_new
+    return out.to(q_c.dtype), state_new
+
+
+def delta_chunkwise_wy(
+    q,
+    k,
+    v,
+    log_decay,
+    erase,
+    write,
+    symmetric=False,
+    chunk_size=64,
+    initial_state=None,
+    checkpoint_chunks=False,
+    compute_dtype=None,
+    solver="neumann",
+):
+    """WY form of delta_recurrent; `compute_dtype` defaults to q.dtype."""
+    if compute_dtype is None:
+        compute_dtype = q.dtype
+    B, H, T, Dk = q.shape
+    Dv = v.shape[-1]
+    state = _zeros_state(B, H, Dk, Dv, q, initial_state).float()
+    outs = []
+    for start in range(0, T, chunk_size):
+        end = min(start + chunk_size, T)
+        args = (
+            q[:, :, start:end],
+            k[:, :, start:end],
+            v[:, :, start:end],
+            log_decay[:, :, start:end],
+            erase[:, :, start:end],
+            write[:, :, start:end],
+            state,
+        )
+        if checkpoint_chunks and torch.is_grad_enabled():
+            out_c, state = cp.checkpoint(
+                _delta_chunk_wy, *args, symmetric, compute_dtype, solver,
+                use_reentrant=False,
+            )
+        else:
+            out_c, state = _delta_chunk_wy(
+                *args, symmetric, compute_dtype, solver
+            )
+        outs.append(out_c)
+    return torch.cat(outs, dim=2), state
