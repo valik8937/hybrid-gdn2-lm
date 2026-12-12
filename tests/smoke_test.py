@@ -1,0 +1,30 @@
+"""Run all module tests (no pytest needed): python tests/smoke_test.py"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from test_data import test_encode_texts_appends_eos, test_sample_batch_shifts_by_one
+from test_linear_attention import (
+    test_gdn2_chunkwise_matches_recurrent,
+    test_kdaplus_checkpoint_chunks_match,
+    test_kdaplus_chunkwise_matches_recurrent,
+    test_scalar_chunkwise_matches_recurrent,
+    test_tied_scalar_gates_reduce_to_gdn,
+)
+from test_model import test_all_linear_variants_step, test_default_config_param_count
+from test_optim import test_muon_factory_and_step
+
+if __name__ == "__main__":
+    test_scalar_chunkwise_matches_recurrent()
+    test_gdn2_chunkwise_matches_recurrent()
+    test_kdaplus_chunkwise_matches_recurrent()
+    test_kdaplus_checkpoint_chunks_match()
+    test_tied_scalar_gates_reduce_to_gdn()
+    test_all_linear_variants_step()
+    test_default_config_param_count()
+    test_encode_texts_appends_eos()
+    test_sample_batch_shifts_by_one()
+    test_muon_factory_and_step()
+    print("ALL SMOKE TESTS PASSED")

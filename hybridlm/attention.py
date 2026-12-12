@@ -1,0 +1,191 @@
+"""Token mixers: softmax GQA attention and gated delta-rule linear attention.
+
+Both modules share the interface forward(x: (B, T, d_model)) -> (B, T, d_model),
+so Block can swap them by layer index (see model.py / GPTConfig.softmax_every).
+
+GatedDeltaAttention implements three delta-rule variants behind one interface
+(cfg.linear_variant):
+  * "gdn"      original Gated DeltaNet (arXiv:2412.06464): scalar decay +
+               scalar (tied) erase/write gate per head.
+  * "gdn2"     Gated DeltaNet-2 (arXiv:2605.22791): channel-wise decay and
+               decoupled channel-wise erase (key-side) / write (value-side)
+               gates. NOTE: asymmetric erasure is non-normal and can amplify
+               the recurrent state on long contexts (arXiv:2611.34051).
+  * "kda_plus" KDA+ (arXiv:2611.34051, default): GDN-2 gates with symmetric
+               erasure (u = sqrt(b) * k used for both read and modify) plus
+               a decay-regulated residual write. Non-expansive propagation:
+               state norm cannot grow without new writes.
+
+Gate projections for gdn2/kda_plus use a shared low-rank trunk
+(d_model -> gate_rank -> heads) instead of three full projections;
+this follows the sensitivity-allocation finding of Muir (arXiv:2611.08376)
+that erase gates tolerate much lower rank than writes.
+"""
+
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .config import GPTConfig
+from .linear_attention import delta_chunkwise, gated_delta_chunkwise
+from .norms import RMSNorm
+from .rope import apply_rope, rope_cos_sin
+
+
+def repeat_kv(x, n_rep):
+    """x: (B, T, Hkv, D) -> (B, T, Hkv*n_rep, D)."""
+    if n_rep == 1:
+        return x
+    B, T, Hkv, D = x.shape
+    x = x[:, :, :, None, :].expand(B, T, Hkv, n_rep, D)
+    return x.reshape(B, T, Hkv * n_rep, D)
+
+
+class SoftmaxAttention(nn.Module):
+    """Grouped-query causal softmax attention with RoPE (standard SDPA)."""
+
+    def __init__(self, cfg: GPTConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.n_head = cfg.n_head
+        self.n_kv_head = cfg.n_kv_head
+        self.head_dim = cfg.head_dim
+        self.q_proj = nn.Linear(cfg.d_model, cfg.n_head * cfg.head_dim, bias=False)
+        self.k_proj = nn.Linear(cfg.d_model, cfg.n_kv_head * cfg.head_dim, bias=False)
+        self.v_proj = nn.Linear(cfg.d_model, cfg.n_kv_head * cfg.head_dim, bias=False)
+        self.o_proj = nn.Linear(cfg.n_head * cfg.head_dim, cfg.d_model, bias=False)
+
+    def forward(self, x):
+        B, T, _ = x.shape
+        cfg = self.cfg
+        q = self.q_proj(x).view(B, T, self.n_head, self.head_dim)
+        k = self.k_proj(x).view(B, T, self.n_kv_head, self.head_dim)
+        v = self.v_proj(x).view(B, T, self.n_kv_head, self.head_dim)
+
+        cos, sin = rope_cos_sin(T, self.head_dim, cfg.rope_theta, x.device)
+        q = apply_rope(q, cos, sin)
+        k = apply_rope(k, cos, sin)
+
+        n_rep = self.n_head // self.n_kv_head
+        k = repeat_kv(k, n_rep)
+        v = repeat_kv(v, n_rep)
+        y = F.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), is_causal=True
+        )
+        y = y.transpose(1, 2).contiguous().view(B, T, self.n_head * self.head_dim)
+        return self.o_proj(y)
+
+
+class GatedDeltaAttention(nn.Module):
+    """Delta-rule linear attention layer (variant selected by cfg.linear_variant)."""
+
+    def __init__(self, cfg: GPTConfig):
+        super().__init__()
+        assert cfg.linear_variant in ("gdn", "gdn2", "kda_plus"), cfg.linear_variant
+        self.cfg = cfg
+        self.variant = cfg.linear_variant
+        self.n_head = cfg.n_head
+        self.head_dim = cfg.head_dim
+        d = cfg.d_model
+        self.q_proj = nn.Linear(d, d, bias=False)
+        self.k_proj = nn.Linear(d, d, bias=False)
+        self.v_proj = nn.Linear(d, d, bias=False)
+        self.o_proj = nn.Linear(d, d, bias=False)
+        self.gate_proj = nn.Linear(d, d, bias=False)  # SiLU output gate
+        self.out_norm = RMSNorm(cfg.head_dim, cfg.norm_eps)
+
+        if cfg.conv_kernel > 0:
+            self.conv_q = nn.Conv1d(
+                d, d, cfg.conv_kernel, groups=d, bias=True, padding=0
+            )
+            self.conv_k = nn.Conv1d(
+                d, d, cfg.conv_kernel, groups=d, bias=True, padding=0
+            )
+            self.conv_v = nn.Conv1d(
+                d, d, cfg.conv_kernel, groups=d, bias=True, padding=0
+            )
+        else:
+            self.conv_q = self.conv_k = self.conv_v = None
+
+        if self.variant == "gdn":
+            self.alpha_proj = nn.Linear(d, cfg.n_head, bias=True)
+            self.beta_proj = nn.Linear(d, cfg.n_head, bias=True)
+            with torch.no_grad():
+                self.alpha_proj.bias.fill_(2.0)  # sigmoid(2) ~= 0.88 decay
+                self.beta_proj.bias.fill_(0.0)  # sigmoid(0) = 0.5 write
+            self.gate_in = self.erase_head = self.write_head = self.decay_head = None
+        else:
+            self.alpha_proj = self.beta_proj = None
+            r = cfg.gate_rank
+            self.gate_in = nn.Linear(d, r, bias=False)
+            self.erase_head = nn.Linear(r, cfg.n_head * cfg.head_dim, bias=True)
+            self.write_head = nn.Linear(r, cfg.n_head * cfg.head_dim, bias=True)
+            self.decay_head = nn.Linear(r, cfg.n_head * cfg.head_dim, bias=True)
+            # Log-decay parameterization (GDN-2 eq. 12):
+            #   g = -exp(A_log) * softplus(W_f x + dt_bias), alpha = exp(g)
+            a_log = torch.empty(cfg.n_head, cfg.head_dim)
+            a_log.uniform_(0.0, math.log(16.0))  # exp(A_log) in [1, 16]
+            self.A_log = nn.Parameter(a_log)
+            dt = torch.exp(
+                torch.empty(cfg.n_head * cfg.head_dim).uniform_(
+                    math.log(0.001), math.log(0.1)
+                )
+            )
+            dt_bias = torch.log(torch.expm1(dt))  # inverse softplus
+            self.dt_bias = nn.Parameter(dt_bias)
+
+    def _short_conv(self, x, conv):
+        if conv is None:
+            return x
+        y = x.transpose(1, 2)  # (B, D, T)
+        y = F.pad(y, (conv.kernel_size[0] - 1, 0))
+        y = conv(y)
+        return F.silu(y.transpose(1, 2))
+
+    def forward(self, x):
+        B, T, _ = x.shape
+        H, Dh = self.n_head, self.head_dim
+        q = self._short_conv(self.q_proj(x), self.conv_q).view(B, T, H, Dh)
+        k = self._short_conv(self.k_proj(x), self.conv_k).view(B, T, H, Dh)
+        v = self._short_conv(self.v_proj(x), self.conv_v).view(B, T, H, Dh)
+
+        q = F.normalize(q.float(), dim=-1) * (Dh**-0.5)
+        k = F.normalize(k.float(), dim=-1)
+        v = v.float()
+        qh = q.transpose(1, 2)
+        kh = k.transpose(1, 2)
+        vh = v.transpose(1, 2)
+
+        if self.variant == "gdn":
+            alpha = torch.sigmoid(self.alpha_proj(x).float()).transpose(1, 2)
+            beta = torch.sigmoid(self.beta_proj(x).float()).transpose(1, 2)
+            y, _ = gated_delta_chunkwise(
+                qh, kh, vh, alpha, beta, chunk_size=self.cfg.gdn_chunk_size
+            )
+        else:
+            trunk = self.gate_in(x.float())
+            erase = torch.sigmoid(self.erase_head(trunk)).view(B, T, H, Dh)
+            write = torch.sigmoid(self.write_head(trunk)).view(B, T, H, Dh)
+            decay_raw = self.decay_head(trunk).view(B, T, H, Dh)
+            log_decay = -torch.exp(self.A_log)[None, None] * F.softplus(
+                decay_raw + self.dt_bias.view(H, Dh)
+            )
+            y, _ = delta_chunkwise(
+                qh,
+                kh,
+                vh,
+                log_decay.transpose(1, 2),
+                erase.transpose(1, 2),
+                write.transpose(1, 2),
+                symmetric=(self.variant == "kda_plus"),
+                chunk_size=self.cfg.gdn_chunk_size,
+                checkpoint_chunks=self.cfg.gdn_checkpoint_chunks,
+            )
+
+        y = y.transpose(1, 2).contiguous().view(B, T, H, Dh)  # (B,T,H,Dh)
+        y = self.out_norm(y)
+        gate = F.silu(self.gate_proj(x)).view(B, T, H, Dh)
+        y = (y * gate).reshape(B, T, H * Dh)
+        return self.o_proj(y.to(x.dtype))
